@@ -1,0 +1,198 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Nordvik v49 - IAM: IT-drift (grupp + admin-roll med MFA och källnätsbegränsning), extern konsult (bara läsa),
+  och en instansroll för webbservrarna (inga nycklar på servrarna, bara det de behöver). Alla behörigheter på ett ställe.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+  AdminCidr:
+    Type: String
+    Description: Nät som får ta admin-rollen. I drift Nordviks kontorsnät 198.51.100.0/24; under arbetet din egen IP/32.
+  RequireMfa:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Kräv MFA för att ta admin-rollen.
+
+Conditions:
+  MfaRequired: !Equals [!Ref RequireMfa, 'true']
+
+Resources:
+  # ====================================================================
+  # 1. IT-drift: tre personer. Användarna har nästan inga rättigheter själva;
+  #    de tar admin-rollen, och det får bara ske med MFA från kontorsnätet.
+  # ====================================================================
+  AdminRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Prefix}-admin-role'
+      Description: Administratör för hela Nordvik-miljön. Kan bara tas med MFA från AdminCidr.
+      MaxSessionDuration: 3600
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'     # vilka användare som får ta rollen styrs av gruppens policy
+            Action: sts:AssumeRole
+            Condition: !If
+              - MfaRequired
+              - Bool: { 'aws:MultiFactorAuthPresent': 'true' }
+                IpAddress: { 'aws:SourceIp': !Ref AdminCidr }
+              - IpAddress: { 'aws:SourceIp': !Ref AdminCidr }
+
+  ItOpsGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub '${Prefix}-it-drift'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/IAMUserChangePassword'
+      Policies:
+        - PolicyName: assume-admin-role
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !GetAtt AdminRole.Arn
+        - PolicyName: manage-own-mfa
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:CreateVirtualMFADevice
+                  - iam:EnableMFADevice
+                  - iam:ResyncMFADevice
+                  - iam:ListMFADevices
+                  - iam:DeactivateMFADevice
+                  - iam:DeleteVirtualMFADevice
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${!aws:username}'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:mfa/${!aws:username}'
+              - Effect: Allow
+                Action: [iam:ListVirtualMFADevices, iam:GetUser]
+                Resource: '*'
+
+  # De tre i IT-drift. Användarna skapas utan lösenord: personerna får sina inloggningar vid onboarding
+  # (aws iam create-login-profile --password-reset-required), så att inga lösenord ligger i repot.
+  OpsUser1:
+    Type: AWS::IAM::User
+    Properties: { UserName: !Sub '${Prefix}-drift1', Groups: [!Ref ItOpsGroup] }
+  OpsUser2:
+    Type: AWS::IAM::User
+    Properties: { UserName: !Sub '${Prefix}-drift2', Groups: [!Ref ItOpsGroup] }
+  OpsUser3:
+    Type: AWS::IAM::User
+    Properties: { UserName: !Sub '${Prefix}-drift3', Groups: [!Ref ItOpsGroup] }
+
+  # ====================================================================
+  # 2. Extern konsult: får bara läsa instanser, larm och loggar. Ingen åtkomst till backuper eller hemligheter.
+  # ====================================================================
+  ConsultantGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub '${Prefix}-extern-konsult'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ReadOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AutoScalingReadOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/ElasticLoadBalancingReadOnly'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonRDSReadOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchReadOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchLogsReadOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/IAMUserChangePassword'
+      Policies:
+        # Uttryckligt nej är starkare än allt annat: konsulten kan aldrig läsa backuper, hemligheter eller nycklar,
+        # även om en av de ovan nämnda hanterade policyerna skulle ändras.
+        - PolicyName: no-access-to-data-and-secrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Deny
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - secretsmanager:GetSecretValue
+                  - ssm:GetParameter*
+                  - kms:Decrypt
+                Resource: '*'
+
+  ConsultantUser:
+    Type: AWS::IAM::User
+    Properties: { UserName: !Sub '${Prefix}-konsult1', Groups: [!Ref ConsultantGroup] }
+
+  # ====================================================================
+  # 3. Instansrollen: webbservrarna. Inga nycklar lagras på servern, rollen ger tillfälliga uppgifter.
+  # ====================================================================
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Prefix}-web-role'      # fast namn: backup-bucketens policy refererar till den
+      Description: Webbservrarna. Läsa sina hemligheter, skicka mätvärden och loggar, läsa och skriva backuper men inte radera.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy'   # mätvärden, loggar och parametern AmazonCloudWatch-*
+      Policies:
+        - PolicyName: backup-read-write-no-delete
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource:
+                  Fn::Sub:
+                    - 'arn:${AWS::Partition}:s3:::${Bucket}'
+                    - Bucket:
+                        Fn::ImportValue: !Join ['-', [!Ref Prefix, data, BackupBucketName]]
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+                Resource:
+                  - Fn::Sub:
+                      - 'arn:${AWS::Partition}:s3:::${Bucket}/db/*'
+                      - Bucket:
+                          Fn::ImportValue: !Join ['-', [!Ref Prefix, data, BackupBucketName]]
+                  - Fn::Sub:
+                      - 'arn:${AWS::Partition}:s3:::${Bucket}/files/*'
+                      - Bucket:
+                          Fn::ImportValue: !Join ['-', [!Ref Prefix, data, BackupBucketName]]
+              - Effect: Deny
+                Action: [s3:DeleteObject, s3:DeleteObjectVersion, s3:DeleteBucket]
+                Resource: '*'
+        - PolicyName: read-own-secrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - Fn::ImportValue: !Join ['-', [!Ref Prefix, data, DbSecretArn]]
+                  - Fn::ImportValue: !Join ['-', [!Ref Prefix, webb, WpAdminSecretArn]]
+                  - Fn::ImportValue: !Join ['-', [!Ref Prefix, webb, WpSaltSecretArn]]
+
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref WebRole]
+
+Outputs:
+  InstanceProfileArn:
+    Value: !GetAtt WebInstanceProfile.Arn
+    Export: { Name: !Sub '${Prefix}-iam-InstanceProfileArn' }
+  WebRoleName:
+    Value: !Ref WebRole
+  AdminRoleArn:
+    Value: !GetAtt AdminRole.Arn
+  ItOpsGroupName:
+    Value: !Ref ItOpsGroup
+  ConsultantGroupName:
+    Value: !Ref ConsultantGroup

@@ -1,0 +1,259 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Nordvik v49 - Datastack: RDS MariaDB i två zoner (Multi-AZ) med lösenord i Secrets Manager, krypterat EFS för uppladdade filer,
+  och en backup-bucket med versionering, 30 dagars livscykel och regler som hindrar servrarna från att radera.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+  BackupBucketName:
+    Type: String
+    Description: Globalt unikt bucketnamn enligt mönstret nordvik-backup-<användarnamn>-01.
+    AllowedPattern: '^[a-z0-9][a-z0-9-]{2,62}$'
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues: [db.t3.micro, db.t3.small, db.t4g.micro, db.t4g.small]
+    Description: Räcker gott för en databas på 2 GB med 10-120 besökare. Graviton (t4g) är billigare än t3.
+  DbEngineVersion:
+    Type: String
+    Default: "11.8"
+    Description: Huvudversion av MariaDB. RDS väljer en aktuell patchversion.
+  DbName:
+    Type: String
+    Default: wordpress
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9]{0,62}$'
+  DbUsername:
+    Type: String
+    Default: dbadmin
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,15}$'
+  MultiAz:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      true = en standby-databas i den andra zonen med automatisk failover (krävs för att portalen ska överleva att en zon faller bort).
+      false bara om kontot inte tillåter Multi-AZ.
+  DbAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    Description: GB. Databasen är 2 GB och växer 100 MB i månaden. Lagringen växer automatiskt upp till MaxAllocatedStorage.
+  DbMaxAllocatedStorage:
+    Type: Number
+    Default: 100
+    MinValue: 20
+  BackupRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 0
+    MaxValue: 35
+    Description: RDS egna automatiska backuper (utöver dumparna i S3). Ett konto med free plan kan kräva 1.
+  BackupRetentionInS3Days:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Så länge sparas databasdumpar och tidigare versioner av filer i backup-bucketen (kravet är 30 dagar).
+
+Conditions:
+  UseMultiAz: !Equals [!Ref MultiAz, 'true']
+
+Resources:
+  # ---------------- Databasen ----------------
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub 'Master credentials for ${Prefix} RDS'
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${DbUsername}"}'
+        GenerateStringKey: password
+        PasswordLength: 24
+        ExcludePunctuation: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${Prefix}-db-secret'
+
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for RDS (two zones)
+      SubnetIds:
+        - Fn::ImportValue: !Join ['-', [!Ref Prefix, natverk, PrivateSubnetAId]]
+        - Fn::ImportValue: !Join ['-', [!Ref Prefix, natverk, PrivateSubnetBId]]
+      Tags:
+        - Key: Name
+          Value: !Sub '${Prefix}-db-subnets'
+
+  DbInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete                 # labbval: rivningen blir fullständig. I drift: Snapshot.
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${Prefix}-db'
+      Engine: mariadb
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: !Ref DbAllocatedStorage
+      MaxAllocatedStorage: !Ref DbMaxAllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: !Ref DbName
+      MasterUsername: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:username}}'
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Join ['-', [!Ref Prefix, natverk, DbSgId]]
+      PubliclyAccessible: false            # databasen får aldrig vara nåbar från internet
+      MultiAZ: !If [UseMultiAz, true, false]
+      BackupRetentionPeriod: !Ref BackupRetentionDays
+      CopyTagsToSnapshot: true
+      AutoMinorVersionUpgrade: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${Prefix}-db'
+
+  DbSecretAttachment:
+    Type: AWS::SecretsManager::SecretTargetAttachment
+    Properties:
+      SecretId: !Ref DbSecret
+      TargetId: !Ref DbInstance
+      TargetType: AWS::RDS::DBInstance
+
+  # ---------------- Delad fil-lagring (uppladdade filer) ----------------
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: bursting
+      LifecyclePolicies:
+        - TransitionToIA: AFTER_30_DAYS    # sällan öppnade filer blir billigare
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub '${Prefix}-efs'
+      FileSystemPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowMount
+            Effect: Allow
+            Principal: { AWS: "*" }
+            Action:
+              - elasticfilesystem:ClientMount
+              - elasticfilesystem:ClientWrite
+              - elasticfilesystem:ClientRootAccess
+            Resource: "*"
+          - Sid: DenyUnencryptedTransport
+            Effect: Deny
+            Principal: { AWS: "*" }
+            Action: "*"
+            Resource: "*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  MountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId:
+        Fn::ImportValue: !Join ['-', [!Ref Prefix, natverk, PrivateSubnetAId]]
+      SecurityGroups:
+        - Fn::ImportValue: !Join ['-', [!Ref Prefix, natverk, EfsSgId]]
+
+  MountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId:
+        Fn::ImportValue: !Join ['-', [!Ref Prefix, natverk, PrivateSubnetBId]]
+      SecurityGroups:
+        - Fn::ImportValue: !Join ['-', [!Ref Prefix, natverk, EfsSgId]]
+
+  # ---------------- Backup-bucket (utanför servrarna) ----------------
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete                 # tömmer teardown-v49.sh först (inkl. versioner)
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BackupBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled                    # skriver en server över en fil finns den gamla versionen kvar
+      LifecycleConfiguration:
+        Rules:
+          - Id: databasdumpar-sparas-30-dagar
+            Status: Enabled
+            Prefix: db/
+            ExpirationInDays: !Ref BackupRetentionInS3Days
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
+          - Id: tidigare-filversioner-sparas-30-dagar
+            Status: Enabled
+            Prefix: files/
+            NoncurrentVersionExpiration: { NoncurrentDays: !Ref BackupRetentionInS3Days }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
+      Tags:
+        - Key: Name
+          Value: !Ref BackupBucketName
+
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt BackupBucket.Arn
+              - !Sub '${BackupBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+          # Andra låset: även om någon skulle ge servrarnas roll mer rättigheter kan den inte radera eller ändra reglerna.
+          - Sid: DenyDeleteForWebServers
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - 's3:DeleteObject'
+              - 's3:DeleteObjectVersion'
+              - 's3:DeleteBucket'
+              - 's3:PutLifecycleConfiguration'
+              - 's3:PutBucketVersioning'
+              - 's3:PutBucketPolicy'
+            Resource:
+              - !GetAtt BackupBucket.Arn
+              - !Sub '${BackupBucket.Arn}/*'
+            Condition:
+              ArnLike:
+                'aws:PrincipalArn': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${Prefix}-web-role'
+
+Outputs:
+  EfsId:
+    Value: !Ref FileSystem
+    Export: { Name: !Sub '${Prefix}-data-EfsId' }
+  DbEndpoint:
+    Value: !GetAtt DbInstance.Endpoint.Address
+    Export: { Name: !Sub '${Prefix}-data-DbEndpoint' }
+  DbSecretArn:
+    Value: !Ref DbSecret
+    Export: { Name: !Sub '${Prefix}-data-DbSecretArn' }
+  BackupBucketName:
+    Value: !Ref BackupBucket
+    Export: { Name: !Sub '${Prefix}-data-BackupBucketName' }
+  DbInstanceId:
+    Value: !Ref DbInstance

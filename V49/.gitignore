@@ -1,0 +1,5 @@
+.env
+*.pem
+lasttest-*.txt
+failover-*.txt
+zon-test-*.txt

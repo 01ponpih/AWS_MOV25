@@ -1,0 +1,341 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Nordvik v49 - Övervakningsstack: SNS-topic med e-postprenumeration till driftmejlen, larm på CPU (70 % i 5 min), minne (80 %)
+  och disk (80 %) samt ohälsosamma servrar, 5xx-fel och sajtkoll, dashboard, och en serverlös sajtkoll (Lambda + EventBridge).
+  Importerar från nordvik-skala. Byggs sist och rivs först.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+  AlarmEmail:
+    Type: String
+    Description: E-postadress som får larmen (Nordviks driftmejl i drift, din egen under arbetet). Skickas in vid deploy, finns inte i repot. Prenumerationen måste bekräftas i mailet.
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: Ange en giltig e-postadress.
+  CpuThreshold:
+    Type: Number
+    Default: 70
+    Description: CPU (medel för gruppen, 5 min) över detta ger larm. Skalningen sker vid 60, så 70 betyder att skalningen inte hinner med eller att gruppen står på max.
+  MemoryThreshold:
+    Type: Number
+    Default: 80
+    Description: Minnesanvändning (värsta servern, 5 min) i procent.
+  DiskThreshold:
+    Type: Number
+    Default: 80
+    Description: Diskanvändning på / (värsta servern, 5 min) i procent.
+  Http5xxThreshold:
+    Type: Number
+    Default: 10
+    Description: Antal 5xx-fel från servrarna på 5 minuter som ger larm.
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+    Description: Lagringstid för sajtkollens loggar.
+
+Resources:
+  # ---------------- Notifiering ----------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${Prefix}-larm'
+      DisplayName: !Sub '${Prefix} larm'
+
+  AlarmSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------- Larm på gruppen och lastbalanseraren ----------------
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefix}-cpu-hog'
+      AlarmDescription: >-
+        CPU för hela gruppen över tröskeln i 5 minuter. Åtgärd: titta på Activity i Auto Scaling-gruppen och om gruppen
+        redan står på max. Pågår ett lasttest är larmet väntat.
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Join ['-', [!Ref Prefix, skala, AutoScalingGroupName]]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref CpuThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  MemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefix}-minne'
+      AlarmDescription: >-
+        Minnesanvändningen på den värsta servern i gruppen är hög. Åtgärd: ta reda på vilken server (CWAgent per InstanceId)
+        och vad som använder minnet. Mätvärdet kommer från CloudWatch-agenten (AWS ser inte minne utifrån).
+      Namespace: CWAgent
+      MetricName: mem_used_percent
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Join ['-', [!Ref Prefix, skala, AutoScalingGroupName]]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref MemoryThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  DiskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefix}-disk'
+      AlarmDescription: >-
+        Disken (/) på den värsta servern i gruppen börjar bli full. Åtgärd: ta reda på vilken server och vilka filer
+        som växer (loggar, temporära filer). Mätvärdet kommer från CloudWatch-agenten.
+      Namespace: CWAgent
+      MetricName: disk_used_percent
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Join ['-', [!Ref Prefix, skala, AutoScalingGroupName]]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref DiskThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  UnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefix}-unhealthy'
+      AlarmDescription: >-
+        Minst en server i target groupen har varit ohälsosam i 3 minuter. Åtgärd: läs Reason i target groupens Targets
+        (eller describe-target-health). Gruppen byter ut servern efter grace period.
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Join ['-', [!Ref Prefix, skala, TargetGroupFullName]]
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Join ['-', [!Ref Prefix, skala, LoadBalancerFullName]]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching          # inga ohälsosamma servrar ger inga data
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  Http5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefix}-5xx'
+      AlarmDescription: >-
+        Servrarna svarar besökare med serverfel (5xx). Åtgärd: sök i error-loggen (/nordvik/httpd/error) efter orsaken.
+        Medvetet inget OK-mail för det här larmet: perioder utan fel är normalläget.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Join ['-', [!Ref Prefix, skala, LoadBalancerFullName]]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref Http5xxThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  SiteCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefix}-sajtkoll'
+      AlarmDescription: >-
+        Sajtkollen (Lambda) får inget 200-svar från sajten utifrån, två gånger i rad. Besökarna märker sannolikt felet.
+        Åtgärd: kontrollera lastbalanseraren och Targets. En tyst kontroll räknas som fel (TreatMissingData: breaching).
+        Direkt efter en ny deploy kan larmet gå en gång innan sajtkollen hunnit rapportera.
+      Namespace: Nordvik/SiteCheck
+      MetricName: Available
+      Dimensions:
+        - Name: Site
+          Value: !Ref Prefix
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # ---------------- Serverless: sajtkoll som Lambda, schemalagd med EventBridge ----------------
+  SiteCheckLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Prefix}-sajtkoll'
+      RetentionInDays: !Ref LogRetentionDays
+
+  SiteCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: put-sitecheck-metrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Nordvik/SiteCheck       # får bara skriva till det egna namespacet
+
+  SiteCheckFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Prefix}-sajtkoll'
+      Description: Frågar sajten som en besökare och rapporterar Available och ResponseTimeMs till CloudWatch
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt SiteCheckRole.Arn
+      Timeout: 20
+      MemorySize: 128
+      LoggingConfig:
+        LogGroup: !Ref SiteCheckLogGroup
+      Environment:
+        Variables:
+          SITE_URL:
+            Fn::ImportValue: !Join ['-', [!Ref Prefix, skala, SiteUrl]]
+          SITE_NAME: !Ref Prefix
+      Code:
+        ZipFile: |
+          import os
+          import time
+          import urllib.request
+
+          import boto3
+
+          cloudwatch = boto3.client("cloudwatch")
+
+
+          def handler(event, context):
+              url = os.environ["SITE_URL"]
+              site = os.environ.get("SITE_NAME", "nordvik")
+              ok = 0
+              started = time.time()
+              try:
+                  request = urllib.request.Request(url, headers={"User-Agent": "nordvik-sajtkoll"})
+                  with urllib.request.urlopen(request, timeout=10) as response:
+                      ok = 1 if response.status == 200 else 0
+              except Exception as error:
+                  print(f"Sajtkoll misslyckades: {error}")
+              elapsed_ms = int((time.time() - started) * 1000)
+              dimensions = [{"Name": "Site", "Value": site}]
+              cloudwatch.put_metric_data(
+                  Namespace="Nordvik/SiteCheck",
+                  MetricData=[
+                      {"MetricName": "Available", "Dimensions": dimensions, "Value": ok, "Unit": "Count"},
+                      {"MetricName": "ResponseTimeMs", "Dimensions": dimensions, "Value": elapsed_ms, "Unit": "Milliseconds"},
+                  ],
+              )
+              print(f"ok={ok} ms={elapsed_ms}")
+              return {"ok": ok, "ms": elapsed_ms}
+
+  SiteCheckSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${Prefix}-sajtkoll-schema'
+      Description: Kör sajtkollen var femte minut
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      Targets:
+        - Id: sajtkoll
+          Arn: !GetAtt SiteCheckFunction.Arn
+
+  SiteCheckPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SiteCheckFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SiteCheckSchedule.Arn
+
+  # ---------------- Dashboard ----------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${Prefix}-drift'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "alarm", "x": 0, "y": 0, "width": 24, "height": 4,
+                "properties": { "title": "M\u00e5r Nordvik bra? Larmen f\u00f6rst",
+                  "alarms": ["${CpuAlarm.Arn}", "${MemoryAlarm.Arn}", "${DiskAlarm.Arn}", "${UnhealthyAlarm.Arn}", "${Http5xxAlarm.Arn}", "${SiteCheckAlarm.Arn}"] } },
+              { "type": "metric", "x": 0, "y": 4, "width": 12, "height": 6,
+                "properties": { "title": "CPU f\u00f6r gruppen (medel)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [ ["AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${AsgName}"] ] } },
+              { "type": "metric", "x": 12, "y": 4, "width": 12, "height": 6,
+                "properties": { "title": "Minne och disk, v\u00e4rsta servern (%)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 300,
+                  "metrics": [ ["CWAgent", "mem_used_percent", "AutoScalingGroupName", "${AsgName}"],
+                               ["CWAgent", "disk_used_percent", "AutoScalingGroupName", "${AsgName}"] ] } },
+              { "type": "metric", "x": 0, "y": 10, "width": 12, "height": 6,
+                "properties": { "title": "Friska och sjuka servrar", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ ["AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${TgFull}", "LoadBalancer", "${LbFull}"],
+                               ["AWS/ApplicationELB", "UnHealthyHostCount", "TargetGroup", "${TgFull}", "LoadBalancer", "${LbFull}"] ] } },
+              { "type": "metric", "x": 12, "y": 10, "width": 12, "height": 6,
+                "properties": { "title": "F\u00f6rfr\u00e5gningar (summa) och serverfel", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ ["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${LbFull}"],
+                               ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${LbFull}"] ] } },
+              { "type": "metric", "x": 0, "y": 16, "width": 12, "height": 6,
+                "properties": { "title": "Sajtkoll utifr\u00e5n: svarstid (ms)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [ ["Nordvik/SiteCheck", "ResponseTimeMs", "Site", "${Prefix}"] ] } },
+              { "type": "log", "x": 12, "y": 16, "width": 12, "height": 6,
+                "properties": { "title": "Bes\u00f6k per statuskod (utan health checks)", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '/${Prefix}/httpd/access' | filter @message not like /ELB-HealthChecker/ | parse @message '* - - [*] \"* * *\" * * *' as ip, time, method, path, proto, status, bytes, rest | stats count(*) as requests by status" } }
+            ]
+          }
+        - AsgName:
+            Fn::ImportValue: !Join ['-', [!Ref Prefix, skala, AutoScalingGroupName]]
+          LbFull:
+            Fn::ImportValue: !Join ['-', [!Ref Prefix, skala, LoadBalancerFullName]]
+          TgFull:
+            Fn::ImportValue: !Join ['-', [!Ref Prefix, skala, TargetGroupFullName]]
+
+Outputs:
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Prefix}-drift'
+  SiteCheckFunctionName:
+    Value: !Ref SiteCheckFunction

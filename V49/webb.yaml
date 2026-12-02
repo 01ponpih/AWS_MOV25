@@ -1,0 +1,112 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Nordvik v49 - Webbstack: WordPress-hemligheter, loggrupper med lagringstid och CloudWatch-agentens konfiguration i Parameter Store.
+  IAM-rollen för servrarna ligger i stacken nordvik-iam, så att alla behörigheter finns på ett ställe.
+  Själva servrarna startas av Auto Scaling-gruppen i nordvik-skala.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+    Description: Hur länge Apache-loggarna sparas i CloudWatch Logs (utan lagringstid sparas de för alltid och kostar).
+
+Resources:
+  WpAdminSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub 'WordPress admin password for ${Prefix}'
+      GenerateSecretString:
+        PasswordLength: 20
+        ExcludePunctuation: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${Prefix}-wp-admin-secret'
+
+  # Frö som alla servrar härleder samma WordPress-salts från (så att inloggningen fungerar oavsett vilken server man träffar)
+  WpSaltSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub 'Seed for WordPress salts, shared by all ${Prefix} web servers'
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${Prefix}-wp-salt-secret'
+
+  # ---------------- Övervakningsunderlag som följer med servrarna ----------------
+  # Loggrupperna skapas HÄR, före servrarna, med lagringstid. Skapar agenten dem själv blir lagringstiden "aldrig".
+  AccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/${Prefix}/httpd/access'
+      RetentionInDays: !Ref LogRetentionDays
+
+  ErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/${Prefix}/httpd/error'
+      RetentionInDays: !Ref LogRetentionDays
+
+  # Agentens konfiguration. Namnet måste börja med AmazonCloudWatch- (så att agentpolicyn får läsa den).
+  # I en !Sub skrivs agentens egna platshållare som ${!aws:...}, annars försöker CloudFormation tolka dem.
+  AgentConfigParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub 'AmazonCloudWatch-${Prefix}'
+      Type: String
+      Description: CloudWatch-agentens konfiguration (servrarna hämtar den vid start)
+      Value: !Sub |
+        {
+          "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+          "metrics": {
+            "namespace": "CWAgent",
+            "append_dimensions": {
+              "AutoScalingGroupName": "${!aws:AutoScalingGroupName}",
+              "InstanceId": "${!aws:InstanceId}"
+            },
+            "aggregation_dimensions": [["AutoScalingGroupName"], ["AutoScalingGroupName", "InstanceId"]],
+            "metrics_collected": {
+              "mem":  { "measurement": ["mem_used_percent"] },
+              "disk": { "measurement": ["used_percent"], "resources": ["/"] }
+            }
+          },
+          "logs": {
+            "logs_collected": {
+              "files": {
+                "collect_list": [
+                  { "file_path": "/var/log/httpd/access_log", "log_group_name": "/${Prefix}/httpd/access", "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/httpd/error_log",  "log_group_name": "/${Prefix}/httpd/error",  "log_stream_name": "{instance_id}" }
+                ]
+              }
+            }
+          }
+        }
+
+Outputs:
+  WpAdminSecretArn:
+    Description: Hämta lösenordet med aws secretsmanager get-secret-value
+    Value: !Ref WpAdminSecret
+    Export: { Name: !Sub '${Prefix}-webb-WpAdminSecretArn' }
+  WpSaltSecretArn:
+    Value: !Ref WpSaltSecret
+    Export: { Name: !Sub '${Prefix}-webb-WpSaltSecretArn' }
+  AgentConfigParameterName:
+    Description: Parametern som agenten hämtar sin konfiguration från
+    Value: !Ref AgentConfigParameter
+    Export: { Name: !Sub '${Prefix}-webb-AgentConfigParameterName' }
+  AccessLogGroupName:
+    Value: !Ref AccessLogGroup
+    Export: { Name: !Sub '${Prefix}-webb-AccessLogGroupName' }
+  ErrorLogGroupName:
+    Value: !Ref ErrorLogGroup
+    Export: { Name: !Sub '${Prefix}-webb-ErrorLogGroupName' }

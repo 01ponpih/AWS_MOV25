@@ -1,0 +1,57 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Nordvik v49 - Budget: månadsbudget på 120 USD med e-postlarm vid 80 % verklig kostnad, 100 % prognos och 100 % verklig kostnad.
+  Ligger i en egen stack så att den kan skapas först (innan något som kostar pengar) och inte påverkar övriga stackar.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+  BudgetEmail:
+    Type: String
+    Description: E-postadress som får budgetlarmen (Nordviks driftmejl i drift, din egen under arbetet).
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+  BudgetLimitUsd:
+    Type: Number
+    Default: 120
+    MinValue: 1
+    Description: Månadsbudget i USD. Kravet är högst 120 USD i månaden.
+
+Resources:
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${Prefix}-budget'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetLimitUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetEmail }
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetEmail }
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetEmail }
+
+Outputs:
+  BudgetName:
+    Value: !Sub '${Prefix}-budget'
