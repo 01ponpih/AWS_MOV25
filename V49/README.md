@@ -11,7 +11,7 @@ Jag har byggt Nordviks hyresgästportal i WordPress på AWS i Stockholm, regione
 
 Grunden är miljön jag byggde för Novatrix, men eftersom Nordvik har andra krav har jag gjort om delar av designen. De största skillnaderna står i avsnittet "Nordviks krav och mina val".
 
-![alt text](image.png)
+![alt text](Images/arkitektur.png)
 
 ---
 
@@ -97,7 +97,7 @@ Servrarna är t3.micro. Enligt Nordviks mätning klarar en sådan cirka 30 samti
 
 Allt ligger i stacken `nordvik-iam`.
 
-![alt text](image-1.png)
+![alt text](Images/behorigheter.png)
 
 - **IT-drift med tre personer** ligger i gruppen `nordvik-it-drift`. Gruppen får nästan ingenting själv, bara ta admin-rollen och hantera sin egen MFA. Rollen `nordvik-admin-role` har full behörighet men kan bara tas med MFA och från `AdminCidr`.
 - **Extern konsult** ligger i `nordvik-extern-konsult`: läsrätt på EC2, RDS, lastbalanserare, Auto Scaling, larm och loggar. Jag lade till ett uttryckligt nej för att läsa S3-innehåll, hemligheter och nycklar. Då kan konsulten aldrig se backuper eller lösenord, även om en hanterad policy skulle ändras.
@@ -463,15 +463,15 @@ Budgeten på högst 120 USD i månaden med tre larm:
 |  ACTUAL     |  GREATER_THAN  |  100.0  |
 ```
 
-![alt text](image-2.png)
+![alt text](<Images/Skärmbild 2026-12-02 145136.png>)
 
 *VPC resource map: två publika och två privata subnät i två zoner, en route table för varje nivå, internet gateway och S3-endpoint.*
 
-![alt text](<Skärmbild 2026-12-02 145008.png>)
+![alt text](<Images/Skärmbild 2026-12-02 145008.png>)
 
 *Mejlen från larmkedjan: prenumerationsbekräftelsen, sedan ALARM och OK för `nordvik-cpu-hog` från lasttestet och `nordvik-unhealthy` från zon-testet.*
 
-![alt text](image-3.png)
+![alt text](<Images/Skärmbild 2026-12-02 145848.png>)
 
 *Dashboarden `nordvik-drift`: larmen överst, sedan CPU, minne och disk, friska servrar där man ser hur gruppen växer till sex under lasttestet, förfrågningar, sajtkoll och statuskoder.*
 
